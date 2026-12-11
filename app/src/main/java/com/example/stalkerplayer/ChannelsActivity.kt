@@ -69,6 +69,7 @@ class ChannelsActivity : AppCompatActivity() {
             val ch = shown[pos]
             startActivity(
                 Intent(this, PlayerActivity::class.java)
+                    .putExtra("id", ch.id)
                     .putExtra("name", ch.name)
                     .putExtra("cmd", ch.cmd)
             )

@@ -167,7 +167,7 @@ class XtreamClient(serverUrl: String, username: String, password: String) : Iptv
         return out
     }
 
-    override fun resolve(cmd: String, forceRefresh: Boolean): String {
+    override fun resolve(cmd: String, channelId: String, forceRefresh: Boolean): String {
         return cmd.trim().replace(" ", "%20")
     }
 

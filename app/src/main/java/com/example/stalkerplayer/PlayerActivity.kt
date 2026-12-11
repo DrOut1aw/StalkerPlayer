@@ -40,6 +40,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -50,7 +51,8 @@ class PlayerActivity : AppCompatActivity() {
         val mimeType: String?,
         val useMagHeaders: Boolean,
         val refreshLink: Boolean,
-        val swapExtension: Boolean
+        val swapExtension: Boolean,
+        val useDirectCmd: Boolean = false
     )
 
     private var player: ExoPlayer? = null
@@ -67,6 +69,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private lateinit var client: IptvClient
     private lateinit var channelCmd: String
+    private var channelId: String = ""
     private var channelName: String = ""
     private var lastResolvedUrl: String = ""
     private var hasError: Boolean = false
@@ -82,6 +85,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private val streamHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -105,6 +109,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         client = c
         channelCmd = cmd
+        channelId = intent.getStringExtra("id") ?: ""
         channelName = intent.getStringExtra("name") ?: ""
 
         setContentView(R.layout.activity_player)
@@ -170,6 +175,7 @@ class PlayerActivity : AppCompatActivity() {
         releasePlayer()
         hasError = false
         endedRetries = 0
+        playerView.useController = true
         errorBox.visibility = View.GONE
         loadingBox.visibility = View.VISIBLE
         topBar.visibility = View.VISIBLE
@@ -178,7 +184,7 @@ class PlayerActivity : AppCompatActivity() {
         loadJob = lifecycleScope.launch {
             try {
                 val resolved = withContext(Dispatchers.IO) {
-                    client.resolve(channelCmd, forceRefresh = forceRefresh)
+                    client.resolve(channelCmd, channelId, forceRefresh = forceRefresh)
                 }
                 lastResolvedUrl = resolved
                 attempts = buildAttempts(resolved)
@@ -219,7 +225,7 @@ class PlayerActivity : AppCompatActivity() {
                 Attempt(mimeType = flippedMime, useMagHeaders = false, refreshLink = false, swapExtension = true)
             )
         }
-        return listOf(
+        val list = mutableListOf(
             // 1. المحاولة الأساسية ببيانات MAG وبالتعرف التلقائي
             Attempt(mimeType = primaryMime, useMagHeaders = true, refreshLink = false, swapExtension = false),
             // 2. تبديل نوع البث (HLS <-> TS) لعلاج الروابط التي تعيد التوجيه أو بدون امتداد
@@ -229,6 +235,19 @@ class PlayerActivity : AppCompatActivity() {
             // 4. تبديل extension=ts <-> extension=m3u8 مع VLC User-Agent
             Attempt(mimeType = MimeTypes.APPLICATION_M3U8, useMagHeaders = false, refreshLink = false, swapExtension = true)
         )
+        val direct = client.directUrlIfAvailable(channelCmd)
+        if (direct.isNotEmpty() && direct != url) {
+            list.add(
+                Attempt(
+                    mimeType = detectMimeType(direct),
+                    useMagHeaders = true,
+                    refreshLink = false,
+                    swapExtension = false,
+                    useDirectCmd = true
+                )
+            )
+        }
+        return list
     }
 
     private fun swapStreamExtension(url: String): Pair<String, String?> {
@@ -264,12 +283,16 @@ class PlayerActivity : AppCompatActivity() {
         attemptJob?.cancel()
         attemptJob = lifecycleScope.launch {
             val activeUrl = try {
-                if (attempt.refreshLink) {
-                    withContext(Dispatchers.IO) {
-                        client.resolve(channelCmd, forceRefresh = true)
-                    }.also { lastResolvedUrl = it }
-                } else {
-                    baseUrl
+                when {
+                    attempt.useDirectCmd -> {
+                        client.directUrlIfAvailable(channelCmd).ifEmpty { baseUrl }
+                    }
+                    attempt.refreshLink -> {
+                        withContext(Dispatchers.IO) {
+                            client.resolve(channelCmd, channelId, forceRefresh = true)
+                        }.also { lastResolvedUrl = it }
+                    }
+                    else -> baseUrl
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -282,6 +305,7 @@ class PlayerActivity : AppCompatActivity() {
             } else {
                 Pair(activeUrl, attempt.mimeType)
             }
+            lastResolvedUrl = finalUrl
 
             playUrl(finalUrl, finalMime, attempt.useMagHeaders)
         }
@@ -397,6 +421,8 @@ class PlayerActivity : AppCompatActivity() {
     private fun showFatalError(message: String) {
         hasError = true
         loadingBox.visibility = View.GONE
+        playerView.hideController()
+        playerView.useController = false
         errorBox.visibility = View.VISIBLE
         topBar.visibility = View.VISIBLE
         tvError.text = message

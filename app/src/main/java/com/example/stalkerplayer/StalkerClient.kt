@@ -23,7 +23,8 @@ interface IptvClient {
     fun expiry(): String
     fun genres(): List<Genre>
     fun channels(): List<Channel>
-    fun resolve(cmd: String, forceRefresh: Boolean = false): String
+    fun resolve(cmd: String, channelId: String = "", forceRefresh: Boolean = false): String
+    fun directUrlIfAvailable(cmd: String): String = ""
     fun streamHeaders(usePrimaryHeaders: Boolean = true): Map<String, String>
 }
 
@@ -55,6 +56,11 @@ class StalkerClient(portalUrl: String, mac: String) : IptvClient {
             "(KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
         const val VLC_UA = "VLC/3.0.20 LibVLC/3.0.20"
         const val EXO_UA = "IPTVSmartersPlayer"
+
+        private val EMPTY_STREAM_REGEX = Regex("([?&])stream=(&|$)", RegexOption.IGNORE_CASE)
+        private val STREAM_PARAM_REGEX = Regex("[?&]stream=(\\d+)", RegexOption.IGNORE_CASE)
+        private val CH_PATH_REGEX = Regex("/ch/(\\d+)", RegexOption.IGNORE_CASE)
+        private val DIGITS_REGEX = Regex("\\d{2,}")
     }
 
     override val primaryUserAgent: String = UA
@@ -169,7 +175,6 @@ class StalkerClient(portalUrl: String, mac: String) : IptvClient {
         if (apiUrl.isEmpty()) {
             throw IOException("فشل الاتصال بالسيرفر: ${last?.message ?: "لم يتم العثور على البورتال"}")
         }
-        // تفعيل الجلسة (قد يفشل في بعض البورتالات دون تأثير)
         runCatching {
             api(
                 "type=stb&action=get_profile&hd=1&auth_second_step=1&num_banks=2" +
@@ -214,9 +219,17 @@ class StalkerClient(portalUrl: String, mac: String) : IptvClient {
         val out = ArrayList<Channel>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val cmd = str(o, "cmd")
-            if (cmd.isEmpty()) continue
-            out.add(Channel(str(o, "id"), str(o, "name"), cmd, str(o, "tv_genre_id")))
+            var cmd = str(o, "cmd")
+            if (cmd.isEmpty()) {
+                val cmds = o.optJSONArray("cmds")
+                if (cmds != null && cmds.length() > 0) {
+                    val first = cmds.optJSONObject(0)
+                    if (first != null) cmd = str(first, "url")
+                }
+            }
+            val id = str(o, "id").ifEmpty { str(o, "ch_id") }
+            if (cmd.isEmpty() && id.isEmpty()) continue
+            out.add(Channel(id, str(o, "name"), cmd, str(o, "tv_genre_id")))
         }
         return out
     }
@@ -249,30 +262,79 @@ class StalkerClient(portalUrl: String, mac: String) : IptvClient {
         return all
     }
 
-    /** يحوّل cmd الخاص بالقناة إلى رابط بث فعلي مع تجديد الجلسة تلقائياً عند الحاجة */
-    override fun resolve(cmd: String, forceRefresh: Boolean): String {
+    override fun directUrlIfAvailable(cmd: String): String {
+        val direct = clean(cmd)
+        return if (isPlayableUrl(direct) && !hasEmptyStreamParam(direct)) {
+            normalizeUrl(direct)
+        } else {
+            ""
+        }
+    }
+
+    /** يحوّل cmd الخاص بالقناة إلى رابط بث فعلي مع معالجة مشكلة stream= الفارغة وتجديد الجلسة */
+    override fun resolve(cmd: String, channelId: String, forceRefresh: Boolean): String {
         if (forceRefresh) {
             runCatching { connect() }
         }
 
-        val firstTry = requestCreateLink(cmd)
-        if (isPlayableUrl(firstTry)) return normalizeUrl(firstTry)
+        val streamId = extractStreamId(cmd, channelId)
+        val firstTry = resolveViaCreateLink(cmd, streamId)
+        if (firstTry.isNotEmpty()) return normalizeUrl(firstTry)
 
         // إعادة محاولة بعد تجديد التوكن (بعض السيرفرات تنهي الجلسة بسرعة)
         if (!forceRefresh) {
             runCatching { connect() }
-            val secondTry = requestCreateLink(cmd)
-            if (isPlayableUrl(secondTry)) return normalizeUrl(secondTry)
+            val secondTry = resolveViaCreateLink(cmd, streamId)
+            if (secondTry.isNotEmpty()) return normalizeUrl(secondTry)
         }
 
-        // خطة بديلة: لو cmd نفسه يحتوي رابط مباشر حقيقي (ليس localhost)
-        val direct = clean(cmd)
-        if (isPlayableUrl(direct)) return normalizeUrl(direct)
+        // خطة بديلة: لو cmd نفسه يحتوي رابط مباشر حقيقي كامل
+        val direct = directUrlIfAvailable(cmd)
+        if (direct.isNotEmpty()) return direct
 
         throw IOException("السيرفر لم يُرجع رابط بث صالح لهذه القناة")
     }
 
-    private fun requestCreateLink(cmd: String): String {
+    private fun resolveViaCreateLink(cmd: String, streamId: String): String {
+        var partialUrl = ""
+
+        // 1) المحاولة بالـ cmd الأصلي أولاً
+        val rawFirst = callCreateLink(cmd)
+        if (isPlayableUrl(rawFirst)) {
+            if (!hasEmptyStreamParam(rawFirst)) return rawFirst
+            partialUrl = rawFirst
+        }
+
+        // 2) لو السيرفر رجّع stream= فاضية (شائع في سيرفرات XUI/Trex) نجرب صيغ /ch/<id> القياسية
+        if (streamId.isNotEmpty()) {
+            val altCmds = listOf(
+                "ffrt http://localhost/ch/$streamId",
+                "ffmpeg http://localhost/ch/$streamId",
+                "http://localhost/ch/$streamId",
+                "ffrt http://localhost/ch/${streamId}_",
+                "ffrt http://localhost/live.php?stream=$streamId",
+                streamId
+            ).distinct().filter { it != cmd }
+
+            for (alt in altCmds) {
+                val r = callCreateLink(alt)
+                if (isPlayableUrl(r)) {
+                    if (!hasEmptyStreamParam(r)) return r
+                    if (partialUrl.isEmpty()) partialUrl = r
+                }
+            }
+
+            // 3) لو السيرفر ما زال يرجع stream= فاضية ومعاها play_token، نعوّض رقم القناة مباشرة في الرابط
+            if (partialUrl.isNotEmpty()) {
+                return fillEmptyStreamParam(partialUrl, streamId)
+            }
+        }
+
+        return ""
+    }
+
+    private fun callCreateLink(cmd: String): String {
+        if (cmd.isBlank()) return ""
         val encodedCmd = URLEncoder.encode(cmd, "UTF-8").replace("+", "%20")
         val queries = listOf(
             "type=itv&action=create_link&cmd=$encodedCmd&series=&forced_storage=undefined&disable_ad=0&download=0",
@@ -288,6 +350,22 @@ class StalkerClient(portalUrl: String, mac: String) : IptvClient {
         }
         return ""
     }
+
+    private fun extractStreamId(cmd: String, channelId: String): String {
+        STREAM_PARAM_REGEX.find(cmd)?.groupValues?.getOrNull(1)?.let { if (it.isNotEmpty()) return it }
+        CH_PATH_REGEX.find(cmd)?.groupValues?.getOrNull(1)?.let { if (it.isNotEmpty()) return it }
+        val cleanChId = channelId.trim()
+        if (cleanChId.isNotEmpty()) return cleanChId
+        return DIGITS_REGEX.find(cmd)?.value ?: ""
+    }
+
+    private fun hasEmptyStreamParam(u: String): Boolean =
+        EMPTY_STREAM_REGEX.containsMatchIn(u)
+
+    private fun fillEmptyStreamParam(u: String, streamId: String): String =
+        EMPTY_STREAM_REGEX.replace(u) { m ->
+            "${m.groupValues[1]}stream=$streamId${m.groupValues[2]}"
+        }
 
     /** يستخرج الرابط الفعلي من نص cmd (مثل "ffmpeg http://..." أو "ffrt http://... -re") */
     private fun clean(c: String): String {
