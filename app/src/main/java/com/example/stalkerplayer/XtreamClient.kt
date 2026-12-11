@@ -194,6 +194,8 @@ class XtreamClient(serverUrl: String, username: String, password: String) : Iptv
                     } else {
                         "$baseUrl/movie/$encUser/$encPass/$id.$ext"
                     }
+                    val rating = formatRating(str(o, "rating"), str(o, "rating_5based"))
+                    val addedAt = str(o, "added").toLongOrNull() ?: 0L
                     out.add(
                         Channel(
                             id = id,
@@ -201,13 +203,17 @@ class XtreamClient(serverUrl: String, username: String, password: String) : Iptv
                             cmd = url,
                             genreId = str(o, "category_id"),
                             logo = str(o, "stream_icon"),
-                            type = ContentType.VOD
+                            type = ContentType.VOD,
+                            rating = rating,
+                            addedAt = addedAt
                         )
                     )
                 }
                 ContentType.SERIES -> {
                     val id = str(o, "series_id")
                     if (id.isEmpty()) continue
+                    val rating = formatRating(str(o, "rating"), str(o, "rating_5based"))
+                    val addedAt = str(o, "last_modified").toLongOrNull() ?: 0L
                     out.add(
                         Channel(
                             id = id,
@@ -215,13 +221,22 @@ class XtreamClient(serverUrl: String, username: String, password: String) : Iptv
                             cmd = id,
                             genreId = str(o, "category_id"),
                             logo = str(o, "cover"),
-                            type = ContentType.SERIES
+                            type = ContentType.SERIES,
+                            rating = rating,
+                            addedAt = addedAt
                         )
                     )
                 }
             }
         }
         return out
+    }
+
+    private fun formatRating(r10: String, r5: String): String {
+        val raw = r10.ifEmpty { r5 }.trim()
+        val num = raw.toDoubleOrNull() ?: return ""
+        if (num <= 0.0) return ""
+        return if (num % 1.0 == 0.0) num.toInt().toString() else String.format(Locale.US, "%.1f", num)
     }
 
     override fun episodes(series: Channel): List<Episode> {

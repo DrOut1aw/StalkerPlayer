@@ -22,7 +22,9 @@ data class Channel(
     val cmd: String,
     val genreId: String,
     val logo: String = "",
-    val type: ContentType = ContentType.LIVE
+    val type: ContentType = ContentType.LIVE,
+    val rating: String = "",
+    val addedAt: Long = 0L
 )
 
 data class Episode(
@@ -288,7 +290,11 @@ class StalkerClient(portalUrl: String, mac: String) : IptvClient {
             val logo = resolveLogoUrl(
                 str(o, "logo").ifEmpty { str(o, "screenshot_uri") }
             )
-            out.add(Channel(id, str(o, "name"), cmd, genre, logo, type))
+            val rating = str(o, "rating_imdb").ifEmpty { str(o, "rating_kinopoisk") }
+                .takeIf { it != "0" && it != "0.0" && it != "N/A" } ?: ""
+            val addedRaw = str(o, "added")
+            val addedAt = addedRaw.toLongOrNull() ?: 0L
+            out.add(Channel(id, str(o, "name"), cmd, genre, logo, type, rating, addedAt))
         }
         return out
     }

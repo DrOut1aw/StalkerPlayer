@@ -1,23 +1,23 @@
 package com.example.stalkerplayer
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil.load
@@ -29,33 +29,53 @@ import kotlinx.coroutines.withContext
 
 class ChannelsActivity : AppCompatActivity() {
 
-    private enum class Tab { LIVE, VOD, SERIES, FAVORITES, RECENTS }
+    companion object {
+        private const val CAT_ALL = "__ALL__"
+        private const val CAT_FAV = "__FAV__"
+        private const val CAT_RECENT = "__RECENT__"
+        private const val CAT_ADDED = "__ADDED__"
+    }
+
+    private data class CatEntry(
+        val id: String,
+        val title: String,
+        val count: Int
+    )
 
     private lateinit var client: IptvClient
     private lateinit var prefs: UserPrefsStore
 
-    private lateinit var tvInfo: TextView
-    private lateinit var spGenres: Spinner
+    private lateinit var sidebarPanel: LinearLayout
+    private lateinit var sidebarDivider: View
+    private lateinit var btnToggleCats: TextView
+    private lateinit var tvCategoryHeader: TextView
+    private lateinit var tvExpirySide: TextView
+    private lateinit var etCatSearch: EditText
     private lateinit var etSearch: EditText
     private lateinit var progressBar: ProgressBar
     private lateinit var tvEmpty: TextView
+    private lateinit var rvCategories: RecyclerView
     private lateinit var rvChannels: RecyclerView
 
     private lateinit var tabLive: TextView
     private lateinit var tabVod: TextView
     private lateinit var tabSeries: TextView
-    private lateinit var tabFavorites: TextView
-    private lateinit var tabRecents: TextView
 
-    private var activeTab: Tab = Tab.LIVE
+    private var activeType: ContentType = ContentType.LIVE
+    private var selectedCatId: String = CAT_ALL
+    private var selectedCatTitle: String = "الكل"
+
     private var allItems = listOf<Channel>()
     private var genres = listOf<Genre>()
-    private var shown = mutableListOf<Channel>()
-    private var genreId: String? = null
+    private var allCats = mutableListOf<CatEntry>()
+    private var shownCats = mutableListOf<CatEntry>()
+    private var shownItems = mutableListOf<Channel>()
     private var favKeys: Set<String> = emptySet()
     private var loadJob: Job? = null
 
-    private lateinit var adapter: ChannelAdapter
+    private lateinit var catAdapter: CategoryAdapter
+    private lateinit var gridAdapter: GridAdapter
+    private lateinit var gridLayoutManager: GridLayoutManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,33 +87,77 @@ class ChannelsActivity : AppCompatActivity() {
         prefs = UserPrefsStore(this)
         setContentView(R.layout.activity_channels)
 
-        findViewById<TextView>(R.id.tvServerTitle).text = Session.serverName
-        tvInfo = findViewById(R.id.tvInfo)
-        spGenres = findViewById(R.id.spGenres)
+        sidebarPanel = findViewById(R.id.sidebarPanel)
+        sidebarDivider = findViewById(R.id.sidebarDivider)
+        btnToggleCats = findViewById(R.id.btnToggleCats)
+        tvCategoryHeader = findViewById(R.id.tvCategoryHeader)
+        tvExpirySide = findViewById(R.id.tvExpirySide)
+        etCatSearch = findViewById(R.id.etCatSearch)
         etSearch = findViewById(R.id.etSearch)
         progressBar = findViewById(R.id.progressBar)
         tvEmpty = findViewById(R.id.tvEmpty)
+        rvCategories = findViewById(R.id.rvCategories)
         rvChannels = findViewById(R.id.rvChannels)
 
         tabLive = findViewById(R.id.tabLive)
         tabVod = findViewById(R.id.tabVod)
         tabSeries = findViewById(R.id.tabSeries)
-        tabFavorites = findViewById(R.id.tabFavorites)
-        tabRecents = findViewById(R.id.tabRecents)
 
-        findViewById<View>(R.id.btnBackHome).setOnClickListener { finish() }
-        findViewById<View>(R.id.btnRefresh).setOnClickListener { refreshActiveTab() }
+        findViewById<TextView>(R.id.tvServerTitle).text = Session.serverName.ifEmpty { "MaherTV" }
+        tvExpirySide.text = "الانتهاء: ${Session.expiry}"
 
-        tabLive.setOnClickListener { selectTab(Tab.LIVE) }
-        tabVod.setOnClickListener { selectTab(Tab.VOD) }
-        tabSeries.setOnClickListener { selectTab(Tab.SERIES) }
-        tabFavorites.setOnClickListener { selectTab(Tab.FAVORITES) }
-        tabRecents.setOnClickListener { selectTab(Tab.RECENTS) }
+        findViewById<View>(R.id.btnBackHome).setOnClickListener {
+            if (!isWideScreen() && sidebarPanel.visibility == View.VISIBLE) {
+                sidebarPanel.visibility = View.GONE
+            } else {
+                finish()
+            }
+        }
 
-        adapter = ChannelAdapter(
-            items = shown,
+        btnToggleCats.setOnClickListener {
+            sidebarPanel.visibility =
+                if (sidebarPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+
+        findViewById<View>(R.id.btnToggleSearch).setOnClickListener {
+            if (etSearch.visibility == View.VISIBLE) {
+                etSearch.setText("")
+                etSearch.visibility = View.GONE
+            } else {
+                etSearch.visibility = View.VISIBLE
+                etSearch.requestFocus()
+            }
+        }
+
+        findViewById<View>(R.id.btnRefresh).setOnClickListener {
+            loadSection(activeType, forceRefresh = true)
+        }
+
+        tabLive.setOnClickListener { selectSection(ContentType.LIVE) }
+        tabVod.setOnClickListener { selectSection(ContentType.VOD) }
+        tabSeries.setOnClickListener { selectSection(ContentType.SERIES) }
+
+        catAdapter = CategoryAdapter(
+            items = shownCats,
+            isSelected = { it.id == selectedCatId },
+            onSelect = { cat ->
+                selectedCatId = cat.id
+                selectedCatTitle = cat.title
+                tvCategoryHeader.text = cat.title
+                catAdapter.notifyDataSetChanged()
+                applyItemFilter()
+                if (!isWideScreen()) {
+                    sidebarPanel.visibility = View.GONE
+                }
+            }
+        )
+        rvCategories.layoutManager = LinearLayoutManager(this)
+        rvCategories.adapter = catAdapter
+
+        gridLayoutManager = GridLayoutManager(this, computeSpanCount())
+        gridAdapter = GridAdapter(
+            items = shownItems,
             isFav = { ch -> favKeys.contains(favKeyOf(ch)) },
-            showTypeBadge = { activeTab == Tab.FAVORITES || activeTab == Tab.RECENTS },
             onClick = { pos -> onItemClicked(pos) },
             onToggleFav = { ch ->
                 val added = prefs.toggleFavorite(Session.serverKey, ch)
@@ -103,112 +167,115 @@ class ChannelsActivity : AppCompatActivity() {
                     if (added) "أُضيفت للمفضلة ★" else "أُزيلت من المفضلة",
                     Toast.LENGTH_SHORT
                 ).show()
-                if (activeTab == Tab.FAVORITES) {
-                    loadLocalTab(Tab.FAVORITES)
-                } else {
-                    adapter.notifyDataSetChanged()
-                }
+                rebuildCategories()
+                applyItemFilter()
             },
             onEpg = { ch -> showEpgDialog(ch) }
         )
-        rvChannels.layoutManager = LinearLayoutManager(this)
-        rvChannels.adapter = adapter
+        rvChannels.layoutManager = gridLayoutManager
+        rvChannels.adapter = gridAdapter
 
-        etSearch.doAfterTextChanged { applyFilter() }
+        etCatSearch.doAfterTextChanged { applyCategoryFilter() }
+        etSearch.doAfterTextChanged { applyItemFilter() }
 
-        selectTab(Tab.LIVE)
+        applyResponsiveLayout()
+        selectSection(ContentType.LIVE)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyResponsiveLayout()
     }
 
     override fun onResume() {
         super.onResume()
         favKeys = prefs.favoriteIds(Session.serverKey)
-        if (activeTab == Tab.FAVORITES || activeTab == Tab.RECENTS) {
-            loadLocalTab(activeTab)
-        } else {
-            adapter.notifyDataSetChanged()
+        if (allItems.isNotEmpty() || selectedCatId == CAT_FAV || selectedCatId == CAT_RECENT) {
+            rebuildCategories()
+            applyItemFilter()
         }
+    }
+
+    private fun isWideScreen(): Boolean {
+        val cfg = resources.configuration
+        return cfg.orientation == Configuration.ORIENTATION_LANDSCAPE || cfg.screenWidthDp >= 600
+    }
+
+    private fun computeSpanCount(): Int {
+        val wide = isWideScreen()
+        return when (activeType) {
+            ContentType.LIVE -> if (wide) 4 else 2
+            ContentType.VOD, ContentType.SERIES -> if (wide) 5 else 3
+        }
+    }
+
+    private fun applyResponsiveLayout() {
+        val wide = isWideScreen()
+        val lp = sidebarPanel.layoutParams
+        val density = resources.displayMetrics.density
+        if (wide) {
+            lp.width = (255 * density).toInt()
+            sidebarPanel.layoutParams = lp
+            sidebarPanel.visibility = View.VISIBLE
+            sidebarDivider.visibility = View.VISIBLE
+            btnToggleCats.visibility = View.GONE
+        } else {
+            lp.width = (240 * density).toInt()
+            sidebarPanel.layoutParams = lp
+            sidebarPanel.visibility = View.GONE
+            sidebarDivider.visibility = View.GONE
+            btnToggleCats.visibility = View.VISIBLE
+        }
+        gridLayoutManager.spanCount = computeSpanCount()
     }
 
     private fun favKeyOf(ch: Channel): String = "${ch.type.name}:${ch.id}:${ch.name}"
 
-    private fun selectTab(tab: Tab) {
-        activeTab = tab
-        updateTabStyles()
-        genreId = null
+    private fun selectSection(type: ContentType) {
+        activeType = type
+        selectedCatId = CAT_ALL
+        selectedCatTitle = "الكل"
+        tvCategoryHeader.text = "الكل"
+        etCatSearch.setText("")
         etSearch.setText("")
-
-        when (tab) {
-            Tab.LIVE -> loadRemoteTab(ContentType.LIVE, forceRefresh = false)
-            Tab.VOD -> loadRemoteTab(ContentType.VOD, forceRefresh = false)
-            Tab.SERIES -> loadRemoteTab(ContentType.SERIES, forceRefresh = false)
-            Tab.FAVORITES -> loadLocalTab(Tab.FAVORITES)
-            Tab.RECENTS -> loadLocalTab(Tab.RECENTS)
-        }
+        updateSectionTabs()
+        gridLayoutManager.spanCount = computeSpanCount()
+        loadSection(type, forceRefresh = false)
     }
 
-    private fun refreshActiveTab() {
-        when (activeTab) {
-            Tab.LIVE -> loadRemoteTab(ContentType.LIVE, forceRefresh = true)
-            Tab.VOD -> loadRemoteTab(ContentType.VOD, forceRefresh = true)
-            Tab.SERIES -> loadRemoteTab(ContentType.SERIES, forceRefresh = true)
-            Tab.FAVORITES -> loadLocalTab(Tab.FAVORITES)
-            Tab.RECENTS -> loadLocalTab(Tab.RECENTS)
-        }
-    }
-
-    private fun updateTabStyles() {
-        val pairs = listOf(
-            tabLive to Tab.LIVE,
-            tabVod to Tab.VOD,
-            tabSeries to Tab.SERIES,
-            tabFavorites to Tab.FAVORITES,
-            tabRecents to Tab.RECENTS
+    private fun updateSectionTabs() {
+        val tabs = listOf(
+            tabLive to ContentType.LIVE,
+            tabVod to ContentType.VOD,
+            tabSeries to ContentType.SERIES
         )
-        for ((tv, t) in pairs) {
-            val selected = t == activeTab
+        for ((tv, t) in tabs) {
+            val selected = t == activeType
             tv.setBackgroundResource(if (selected) R.drawable.bg_tab_selected else R.drawable.bg_tab_normal)
-            tv.setTextColor(
-                when {
-                    selected -> Color.WHITE
-                    t == Tab.FAVORITES -> Color.parseColor("#FBBF24")
-                    else -> Color.parseColor("#D1D5DB")
-                }
-            )
+            tv.setTextColor(if (selected) Color.WHITE else Color.parseColor("#CBD5E1"))
         }
     }
 
-    private fun loadLocalTab(tab: Tab) {
+    private fun loadSection(type: ContentType, forceRefresh: Boolean) {
         loadJob?.cancel()
-        progressBar.visibility = View.GONE
-        spGenres.visibility = View.GONE
-        genres = emptyList()
-        favKeys = prefs.favoriteIds(Session.serverKey)
-        allItems = if (tab == Tab.FAVORITES) {
-            prefs.favorites(Session.serverKey)
-        } else {
-            prefs.recents(Session.serverKey)
-        }
-        applyFilter()
-    }
-
-    private fun loadRemoteTab(type: ContentType, forceRefresh: Boolean) {
-        loadJob?.cancel()
-        spGenres.visibility = View.VISIBLE
         favKeys = prefs.favoriteIds(Session.serverKey)
 
         val cachedG = Session.cachedGenres[type]
         val cachedI = Session.cachedItems[type]
         if (!forceRefresh && cachedG != null && cachedI != null) {
             progressBar.visibility = View.GONE
-            bindGenresAndItems(cachedG, cachedI)
+            genres = cachedG
+            allItems = cachedI
+            rebuildCategories()
+            applyItemFilter()
             return
         }
 
         progressBar.visibility = View.VISIBLE
         tvEmpty.visibility = View.GONE
-        tvInfo.text = "الانتهاء: ${Session.expiry} • جارٍ التحميل..."
-        shown.clear()
-        adapter.notifyDataSetChanged()
+        tvCategoryHeader.text = "جارٍ التحميل..."
+        shownItems.clear()
+        gridAdapter.notifyDataSetChanged()
 
         loadJob = lifecycleScope.launch {
             try {
@@ -217,53 +284,112 @@ class ChannelsActivity : AppCompatActivity() {
                 }
                 Session.cachedGenres[type] = data.first
                 Session.cachedItems[type] = data.second
-                bindGenresAndItems(data.first, data.second)
+                genres = data.first
+                allItems = data.second
+                tvCategoryHeader.text = selectedCatTitle
+                rebuildCategories()
+                applyItemFilter()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                tvCategoryHeader.text = selectedCatTitle
                 tvEmpty.text = "خطأ في التحميل: ${e.message}"
                 tvEmpty.visibility = View.VISIBLE
-                tvInfo.text = "الانتهاء: ${Session.expiry}"
             } finally {
                 progressBar.visibility = View.GONE
             }
         }
     }
 
-    private fun bindGenresAndItems(g: List<Genre>, items: List<Channel>) {
-        genres = g
-        allItems = items
-        val names = listOf("الكل (${items.size})") + genres.map { it.title }
-        val spAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, names)
-        spAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        spGenres.adapter = spAdapter
-        spGenres.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                (v as? TextView)?.setTextColor(Color.WHITE)
-                genreId = if (pos == 0) null else genres[pos - 1].id
-                applyFilter()
-            }
-
-            override fun onNothingSelected(p: AdapterView<*>?) {}
+    private fun sectionFavorites(): List<Channel> {
+        val favs = prefs.favorites(Session.serverKey)
+        return if (activeType == ContentType.SERIES) {
+            favs.filter { it.type == ContentType.SERIES }
+        } else {
+            favs.filter { it.type == activeType }
         }
-        applyFilter()
     }
 
-    private fun applyFilter() {
-        val q = etSearch.text.toString().trim()
-        shown.clear()
-        for (item in allItems) {
-            val matchGenre = genreId == null || item.genreId == genreId
-            val matchQuery = q.isEmpty() || item.name.contains(q, ignoreCase = true)
-            if (matchGenre && matchQuery) shown.add(item)
+    private fun sectionRecents(): List<Channel> {
+        val recs = prefs.recents(Session.serverKey)
+        return when (activeType) {
+            ContentType.LIVE -> recs.filter { it.type == ContentType.LIVE }
+            ContentType.VOD -> recs.filter { it.type == ContentType.VOD }
+            ContentType.SERIES -> recs.filter { it.type == ContentType.VOD || it.type == ContentType.SERIES }
         }
-        adapter.notifyDataSetChanged()
-        tvInfo.text = "الانتهاء: ${Session.expiry} • العدد: ${shown.size}"
-        if (shown.isEmpty() && progressBar.visibility != View.VISIBLE) {
-            tvEmpty.text = when (activeTab) {
-                Tab.FAVORITES -> "لا توجد قنوات مفضلة بعد — اضغط ☆ بجانب أي قناة"
-                Tab.RECENTS -> "لا توجد قنوات مشاهدة حديثاً"
-                else -> "لا توجد عناصر متاحة في هذا القسم"
+    }
+
+    private fun recentlyAddedItems(): List<Channel> {
+        if (allItems.isEmpty()) return emptyList()
+        val hasTimestamps = allItems.any { it.addedAt > 0L }
+        return if (hasTimestamps) {
+            allItems.sortedByDescending { it.addedAt }.take(30)
+        } else {
+            allItems.takeLast(30).reversed()
+        }
+    }
+
+    private fun rebuildCategories() {
+        val countsByGenre = HashMap<String, Int>()
+        for (item in allItems) {
+            countsByGenre[item.genreId] = (countsByGenre[item.genreId] ?: 0) + 1
+        }
+
+        val favCount = sectionFavorites().size
+        val recCount = sectionRecents().size
+        val addedCount = minOf(30, allItems.size)
+
+        allCats.clear()
+        allCats.add(CatEntry(CAT_ALL, "الكل", allItems.size))
+        allCats.add(CatEntry(CAT_FAV, "المفضلة", favCount))
+        allCats.add(CatEntry(CAT_RECENT, "آخر ما تم مشاهدته", recCount))
+        allCats.add(CatEntry(CAT_ADDED, "أضيف مؤخراً", addedCount))
+
+        for (g in genres) {
+            val c = countsByGenre[g.id] ?: 0
+            allCats.add(CatEntry(g.id, g.title, c))
+        }
+        applyCategoryFilter()
+    }
+
+    private fun applyCategoryFilter() {
+        val q = etCatSearch.text.toString().trim()
+        shownCats.clear()
+        for (cat in allCats) {
+            if (q.isEmpty() || cat.title.contains(q, ignoreCase = true)) {
+                shownCats.add(cat)
+            }
+        }
+        catAdapter.notifyDataSetChanged()
+    }
+
+    private fun applyItemFilter() {
+        val source: List<Channel> = when (selectedCatId) {
+            CAT_ALL -> allItems
+            CAT_FAV -> sectionFavorites()
+            CAT_RECENT -> sectionRecents()
+            CAT_ADDED -> recentlyAddedItems()
+            else -> allItems.filter { it.genreId == selectedCatId }
+        }
+
+        val q = etSearch.text.toString().trim()
+        shownItems.clear()
+        if (q.isEmpty()) {
+            shownItems.addAll(source)
+        } else {
+            for (item in source) {
+                if (item.name.contains(q, ignoreCase = true)) {
+                    shownItems.add(item)
+                }
+            }
+        }
+        gridAdapter.notifyDataSetChanged()
+
+        if (shownItems.isEmpty() && progressBar.visibility != View.VISIBLE) {
+            tvEmpty.text = when (selectedCatId) {
+                CAT_FAV -> "لا توجد عناصر في المفضلة بعد — اضغط ☆ على أي عنصر"
+                CAT_RECENT -> "لا توجد عناصر مشاهدة حديثاً"
+                else -> "لا توجد عناصر متاحة هنا"
             }
             tvEmpty.visibility = View.VISIBLE
         } else {
@@ -272,14 +398,14 @@ class ChannelsActivity : AppCompatActivity() {
     }
 
     private fun onItemClicked(pos: Int) {
-        if (pos !in shown.indices) return
-        val ch = shown[pos]
+        if (pos !in shownItems.indices) return
+        val ch = shownItems[pos]
         if (ch.type == ContentType.SERIES) {
             openSeriesDialog(ch)
             return
         }
         prefs.addRecent(Session.serverKey, ch)
-        Session.playlist = shown.toList()
+        Session.playlist = shownItems.toList()
         Session.playlistIndex = pos
         launchPlayer(ch)
     }
@@ -316,7 +442,8 @@ class ChannelsActivity : AppCompatActivity() {
                                 cmd = ep.cmd,
                                 genreId = series.genreId,
                                 logo = ep.logo.ifEmpty { series.logo },
-                                type = ContentType.VOD
+                                type = ContentType.VOD,
+                                rating = series.rating
                             )
                         }
                         val chosen = epChannels[which]
@@ -350,7 +477,7 @@ class ChannelsActivity : AppCompatActivity() {
                 .setTitle(ch.name)
                 .setMessage(msg)
                 .setPositiveButton("تشغيل") { _, _ ->
-                    val idx = shown.indexOf(ch)
+                    val idx = shownItems.indexOf(ch)
                     if (idx >= 0) onItemClicked(idx) else launchPlayer(ch)
                 }
                 .setNegativeButton("إغلاق", null)
@@ -358,62 +485,120 @@ class ChannelsActivity : AppCompatActivity() {
         }
     }
 
-    private class ChannelAdapter(
-        private val items: List<Channel>,
-        private val isFav: (Channel) -> Boolean,
-        private val showTypeBadge: () -> Boolean,
-        private val onClick: (Int) -> Unit,
-        private val onToggleFav: (Channel) -> Unit,
-        private val onEpg: (Channel) -> Unit
-    ) : RecyclerView.Adapter<ChannelAdapter.VH>() {
+    private class CategoryAdapter(
+        private val items: List<CatEntry>,
+        private val isSelected: (CatEntry) -> Boolean,
+        private val onSelect: (CatEntry) -> Unit
+    ) : RecyclerView.Adapter<CategoryAdapter.VH>() {
 
         class VH(v: View) : RecyclerView.ViewHolder(v) {
-            val logo: ImageView = v.findViewById(R.id.ivLogo)
-            val name: TextView = v.findViewById(R.id.tvChannelName)
-            val meta: TextView = v.findViewById(R.id.tvChannelMeta)
-            val epg: TextView = v.findViewById(R.id.btnEpg)
-            val fav: TextView = v.findViewById(R.id.btnFav)
+            val name: TextView = v.findViewById(R.id.tvCatName)
+            val count: TextView = v.findViewById(R.id.tvCatCount)
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
-            val v = LayoutInflater.from(parent.context).inflate(R.layout.item_channel, parent, false)
+            val v = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_category, parent, false)
             return VH(v)
         }
 
         override fun onBindViewHolder(h: VH, pos: Int) {
+            val cat = items[pos]
+            val selected = isSelected(cat)
+            h.name.text = cat.title
+            h.count.text = cat.count.toString()
+            h.itemView.setBackgroundResource(
+                if (selected) R.drawable.bg_cat_selected else R.drawable.bg_cat_normal
+            )
+            h.name.setTextColor(if (selected) Color.WHITE else Color.parseColor("#E2E8F0"))
+            h.count.setTextColor(if (selected) Color.WHITE else Color.parseColor("#94A3B8"))
+            h.itemView.setOnClickListener { onSelect(cat) }
+        }
+
+        override fun getItemCount(): Int = items.size
+    }
+
+    private class GridAdapter(
+        private val items: List<Channel>,
+        private val isFav: (Channel) -> Boolean,
+        private val onClick: (Int) -> Unit,
+        private val onToggleFav: (Channel) -> Unit,
+        private val onEpg: (Channel) -> Unit
+    ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+        companion object {
+            private const val TYPE_LIVE = 0
+            private const val TYPE_POSTER = 1
+        }
+
+        class PosterVH(v: View) : RecyclerView.ViewHolder(v) {
+            val poster: ImageView = v.findViewById(R.id.ivPoster)
+            val title: TextView = v.findViewById(R.id.tvPosterTitle)
+            val rating: TextView = v.findViewById(R.id.tvRating)
+            val fav: TextView = v.findViewById(R.id.btnPosterFav)
+        }
+
+        class LiveVH(v: View) : RecyclerView.ViewHolder(v) {
+            val logo: ImageView = v.findViewById(R.id.ivLiveLogo)
+            val name: TextView = v.findViewById(R.id.tvLiveName)
+            val epg: TextView = v.findViewById(R.id.btnLiveEpg)
+            val fav: TextView = v.findViewById(R.id.btnLiveFav)
+        }
+
+        override fun getItemViewType(position: Int): Int {
+            return if (items[position].type == ContentType.LIVE) TYPE_LIVE else TYPE_POSTER
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val inflater = LayoutInflater.from(parent.context)
+            return if (viewType == TYPE_LIVE) {
+                LiveVH(inflater.inflate(R.layout.item_live_card, parent, false))
+            } else {
+                PosterVH(inflater.inflate(R.layout.item_poster_card, parent, false))
+            }
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, pos: Int) {
             val ch = items[pos]
-            h.name.text = ch.name
-
-            if (ch.logo.isNotEmpty()) {
-                h.logo.load(ch.logo) {
-                    crossfade(true)
-                    placeholder(R.drawable.ic_channel_placeholder)
-                    error(R.drawable.ic_channel_placeholder)
-                }
-            } else {
-                h.logo.setImageResource(R.drawable.ic_channel_placeholder)
-            }
-
-            if (showTypeBadge()) {
-                h.meta.visibility = View.VISIBLE
-                h.meta.text = when (ch.type) {
-                    ContentType.LIVE -> "بث مباشر"
-                    ContentType.VOD -> "فيلم / حلقة"
-                    ContentType.SERIES -> "مسلسل"
-                }
-            } else {
-                h.meta.visibility = View.GONE
-            }
-
-            h.epg.visibility = if (ch.type == ContentType.LIVE) View.VISIBLE else View.GONE
-            h.epg.setOnClickListener { onEpg(ch) }
-
             val fav = isFav(ch)
-            h.fav.text = if (fav) "★" else "☆"
-            h.fav.setTextColor(Color.parseColor(if (fav) "#FBBF24" else "#6B7280"))
-            h.fav.setOnClickListener { onToggleFav(ch) }
-
-            h.itemView.setOnClickListener { onClick(pos) }
+            if (holder is LiveVH) {
+                holder.name.text = ch.name
+                if (ch.logo.isNotEmpty()) {
+                    holder.logo.load(ch.logo) {
+                        crossfade(true)
+                        placeholder(R.drawable.ic_channel_placeholder)
+                        error(R.drawable.ic_channel_placeholder)
+                    }
+                } else {
+                    holder.logo.setImageResource(R.drawable.ic_channel_placeholder)
+                }
+                holder.fav.text = if (fav) "★" else "☆"
+                holder.fav.setTextColor(Color.parseColor(if (fav) "#FBBF24" else "#CBD5E1"))
+                holder.fav.setOnClickListener { onToggleFav(ch) }
+                holder.epg.setOnClickListener { onEpg(ch) }
+                holder.itemView.setOnClickListener { onClick(pos) }
+            } else if (holder is PosterVH) {
+                holder.title.text = ch.name
+                if (ch.logo.isNotEmpty()) {
+                    holder.poster.load(ch.logo) {
+                        crossfade(true)
+                        placeholder(R.drawable.ic_channel_placeholder)
+                        error(R.drawable.ic_channel_placeholder)
+                    }
+                } else {
+                    holder.poster.setImageResource(R.drawable.ic_channel_placeholder)
+                }
+                if (ch.rating.isNotEmpty()) {
+                    holder.rating.text = ch.rating
+                    holder.rating.visibility = View.VISIBLE
+                } else {
+                    holder.rating.visibility = View.GONE
+                }
+                holder.fav.text = if (fav) "★" else "☆"
+                holder.fav.setTextColor(Color.parseColor(if (fav) "#FBBF24" else "#CBD5E1"))
+                holder.fav.setOnClickListener { onToggleFav(ch) }
+                holder.itemView.setOnClickListener { onClick(pos) }
+            }
         }
 
         override fun getItemCount(): Int = items.size

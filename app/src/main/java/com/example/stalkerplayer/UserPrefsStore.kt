@@ -18,6 +18,8 @@ class UserPrefsStore(ctx: Context) {
         .put("genreId", ch.genreId)
         .put("logo", ch.logo)
         .put("type", ch.type.name)
+        .put("rating", ch.rating)
+        .put("addedAt", ch.addedAt)
 
     private fun fromJson(o: JSONObject): Channel {
         val type = runCatching { ContentType.valueOf(o.optString("type", "LIVE")) }
@@ -28,7 +30,9 @@ class UserPrefsStore(ctx: Context) {
             cmd = o.optString("cmd", ""),
             genreId = o.optString("genreId", ""),
             logo = o.optString("logo", ""),
-            type = type
+            type = type,
+            rating = o.optString("rating", ""),
+            addedAt = o.optLong("addedAt", 0L)
         )
     }
 
