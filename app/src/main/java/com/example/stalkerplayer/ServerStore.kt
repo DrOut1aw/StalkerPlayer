@@ -16,9 +16,11 @@ data class Server(
         const val TYPE_STALKER = "stalker"
         const val TYPE_XTREAM = "xtream"
     }
+
+    fun key(): String = "${type}_${url}_${if (type == TYPE_XTREAM) username else mac}".hashCode().toString()
 }
 
-/** حفظ السيرفرات محلياً على الجهاز (يدعم Stalker و Xtream) */
+/** حفظ السيرفرات محلياً على الجهاز (يدعم Stalker و Xtream مع التعديل والحذف) */
 class ServerStore(ctx: Context) {
     private val sp = ctx.getSharedPreferences("servers", Context.MODE_PRIVATE)
 
@@ -47,8 +49,10 @@ class ServerStore(ctx: Context) {
     private fun same(a: Server, b: Server): Boolean =
         a.type == b.type && a.url == b.url && a.mac == b.mac && a.username == b.username
 
-    fun save(s: Server) {
-        val l = all().filterNot { same(it, s) }.toMutableList()
+    fun save(s: Server, replaceTarget: Server? = null) {
+        val l = all().filterNot {
+            same(it, s) || (replaceTarget != null && same(it, replaceTarget))
+        }.toMutableList()
         l.add(0, s)
         write(l)
     }
