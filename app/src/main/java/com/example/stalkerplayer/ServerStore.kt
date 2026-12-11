@@ -12,10 +12,12 @@ class ServerStore(ctx: Context) {
 
     fun all(): MutableList<Server> {
         val out = mutableListOf<Server>()
-        val arr = JSONArray(sp.getString("list", "[]"))
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
-            out.add(Server(o.getString("name"), o.getString("url"), o.getString("mac")))
+        runCatching {
+            val arr = JSONArray(sp.getString("list", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(Server(o.getString("name"), o.getString("url"), o.getString("mac")))
+            }
         }
         return out
     }

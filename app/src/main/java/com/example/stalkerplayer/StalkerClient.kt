@@ -20,6 +20,13 @@ object Session {
     var client: StalkerClient? = null
     var expiry: String = ""
     var serverName: String = ""
+    var cachedGenres: List<Genre>? = null
+    var cachedChannels: List<Channel>? = null
+
+    fun resetCache() {
+        cachedGenres = null
+        cachedChannels = null
+    }
 }
 
 private fun str(o: JSONObject, key: String): String =
@@ -34,6 +41,7 @@ class StalkerClient(portalUrl: String, mac: String) {
     companion object {
         const val UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 " +
             "(KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
+        const val VLC_UA = "VLC/3.0.20 LibVLC/3.0.20"
     }
 
     val mac: String = mac.trim().uppercase(Locale.ROOT)
@@ -43,28 +51,58 @@ class StalkerClient(portalUrl: String, mac: String) {
     private var token = ""
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
         .build()
 
     init {
-        var u = portalUrl.trim()
-        if (!u.startsWith("http", ignoreCase = true)) u = "http://$u"
-        val uri = URI(u)
+        var u = portalUrl.trim().replace(" ", "")
+        if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+            u = "http://$u"
+        }
+        val uri = try {
+            URI(u)
+        } catch (e: Exception) {
+            throw IOException("صيغة رابط البورتال غير صالحة")
+        }
+        val host = uri.host ?: throw IOException("لم يتم العثور على عنوان السيرفر في الرابط")
         val port = if (uri.port > 0) ":${uri.port}" else ""
-        origin = "${uri.scheme}://${uri.host}$port"
+        origin = "${uri.scheme}://$host$port"
         var p = (uri.path ?: "").trimEnd('/')
         if (p.endsWith("/c")) p = p.removeSuffix("/c")
         basePath = p
+    }
+
+    val refererUrl: String
+        get() = "$origin$basePath/c/"
+
+    val cookieHeader: String
+        get() = "mac=$mac; stb_lang=en; timezone=GMT"
+
+    fun streamHeaders(useMagHeaders: Boolean = true): Map<String, String> {
+        if (!useMagHeaders) {
+            return mapOf("Accept" to "*/*")
+        }
+        val map = LinkedHashMap<String, String>()
+        map["X-User-Agent"] = "Model: MAG250; Link: WiFi"
+        map["Referer"] = refererUrl
+        map["Cookie"] = cookieHeader
+        map["Accept"] = "*/*"
+        if (token.isNotEmpty()) {
+            map["Authorization"] = "Bearer $token"
+        }
+        return map
     }
 
     private fun build(url: String, auth: Boolean): Request {
         val b = Request.Builder().url(url)
             .header("User-Agent", UA)
             .header("X-User-Agent", "Model: MAG250; Link: WiFi")
-            .header("Referer", "$origin$basePath/c/")
-            .header("Cookie", "mac=$mac; stb_lang=en; timezone=GMT")
+            .header("Referer", refererUrl)
+            .header("Cookie", cookieHeader)
             .header("Accept", "*/*")
         if (auth && token.isNotEmpty()) b.header("Authorization", "Bearer $token")
         return b.build()
@@ -95,6 +133,8 @@ class StalkerClient(portalUrl: String, mac: String) {
         ).distinct()
 
         var last: Exception? = null
+        apiUrl = ""
+        token = ""
         for (c in candidates) {
             try {
                 val js = parse(
@@ -193,20 +233,81 @@ class StalkerClient(portalUrl: String, mac: String) {
         return all
     }
 
-    /** يحوّل cmd الخاص بالقناة إلى رابط بث فعلي */
-    fun resolve(cmd: String): String {
-        val js = api(
-            "type=itv&action=create_link&cmd=${URLEncoder.encode(cmd, "UTF-8")}" +
-                "&series=&forced_storage=undefined&disable_ad=0&download=0"
-        ).optJSONObject("js")
-        val r = if (js != null) str(js, "cmd") else ""
-        return clean(r.ifEmpty { cmd })
+    /** يحوّل cmd الخاص بالقناة إلى رابط بث فعلي مع تجديد الجلسة تلقائياً عند الحاجة */
+    fun resolve(cmd: String, forceRefresh: Boolean = false): String {
+        if (forceRefresh) {
+            runCatching { connect() }
+        }
+
+        val firstTry = requestCreateLink(cmd)
+        if (isPlayableUrl(firstTry)) return normalizeUrl(firstTry)
+
+        // إعادة محاولة بعد تجديد التوكن (بعض السيرفرات تنهي الجلسة بسرعة)
+        if (!forceRefresh) {
+            runCatching { connect() }
+            val secondTry = requestCreateLink(cmd)
+            if (isPlayableUrl(secondTry)) return normalizeUrl(secondTry)
+        }
+
+        // خطة بديلة: لو cmd نفسه يحتوي رابط مباشر حقيقي (ليس localhost)
+        val direct = clean(cmd)
+        if (isPlayableUrl(direct)) return normalizeUrl(direct)
+
+        throw IOException("السيرفر لم يُرجع رابط بث صالح لهذه القناة")
     }
 
-    // يحذف بادئة مثل "ffmpeg " أو "auto "
+    private fun requestCreateLink(cmd: String): String {
+        val encodedCmd = URLEncoder.encode(cmd, "UTF-8").replace("+", "%20")
+        val queries = listOf(
+            "type=itv&action=create_link&cmd=$encodedCmd&series=&forced_storage=undefined&disable_ad=0&download=0",
+            "type=itv&action=create_link&cmd=$encodedCmd&series=&forced_storage=0&disable_ad=0&download=0"
+        )
+        for (q in queries) {
+            val raw = runCatching {
+                val js = api(q).optJSONObject("js")
+                if (js != null) str(js, "cmd") else ""
+            }.getOrDefault("")
+            val cleaned = clean(raw)
+            if (isPlayableUrl(cleaned)) return cleaned
+        }
+        return ""
+    }
+
+    /** يستخرج الرابط الفعلي من نص cmd (مثل "ffmpeg http://..." أو "ffrt http://... -re") */
     private fun clean(c: String): String {
         val s = c.trim()
+        if (s.isEmpty()) return ""
+        val parts = s.split(Regex("\\s+"))
+        val found = parts.firstOrNull { p ->
+            p.startsWith("http://", ignoreCase = true) ||
+                p.startsWith("https://", ignoreCase = true) ||
+                p.startsWith("rtsp://", ignoreCase = true) ||
+                p.startsWith("rtmp://", ignoreCase = true)
+        }
+        if (found != null) return found
+        if (s.startsWith("/")) return "$origin$s"
         val i = s.lastIndexOf(' ')
         return if (i >= 0) s.substring(i + 1) else s
+    }
+
+    private fun isPlayableUrl(u: String): Boolean {
+        if (u.isEmpty()) return false
+        val lower = u.lowercase(Locale.ROOT)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://") &&
+            !lower.startsWith("rtsp://") && !lower.startsWith("rtmp://")
+        ) {
+            return false
+        }
+        // روابط localhost الداخلية لا تعمل بدون create_link
+        if (lower.startsWith("http://localhost") || lower.startsWith("https://localhost") ||
+            lower.startsWith("http://127.0.0.1") || lower.startsWith("https://127.0.0.1")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun normalizeUrl(u: String): String {
+        return u.trim().replace(" ", "%20")
     }
 }

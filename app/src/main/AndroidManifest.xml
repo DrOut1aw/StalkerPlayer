@@ -19,10 +19,13 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".ChannelsActivity" />
+        <activity
+            android:name=".ChannelsActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" />
 
         <activity
             android:name=".PlayerActivity"
+            android:theme="@style/AppTheme.Player"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:screenOrientation="sensor" />
     </application>

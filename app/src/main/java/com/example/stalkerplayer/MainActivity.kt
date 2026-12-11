@@ -12,9 +12,12 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -22,9 +25,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nameEt: EditText
     private lateinit var urlEt: EditText
     private lateinit var macEt: EditText
+    private lateinit var connectBtn: Button
     private lateinit var status: TextView
     private lateinit var list: ListView
     private var servers = mutableListOf<Server>()
+    private var connectJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,7 +50,7 @@ class MainActivity : AppCompatActivity() {
             hint = "عنوان MAC  00:1A:79:XX:XX:XX"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
         }
-        val btn = Button(this).apply {
+        connectBtn = Button(this).apply {
             text = "اتصال وحفظ"
             setOnClickListener {
                 connect(nameEt.text.toString(), urlEt.text.toString(), macEt.text.toString())
@@ -57,7 +62,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(nameEt)
         root.addView(urlEt)
         root.addView(macEt)
-        root.addView(btn)
+        root.addView(connectBtn)
         root.addView(status)
         root.addView(
             TextView(this).apply { text = "السيرفرات المحفوظة (اضغط مطولاً للحذف):" }
@@ -99,13 +104,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun connect(name: String, url: String, mac: String) {
-        val m = mac.trim().uppercase()
+        val m = mac.trim().replace("-", ":").uppercase(Locale.ROOT)
         if (url.isBlank() || !Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$").matches(m)) {
-            status.text = "تأكد من الرابط ومن صيغة MAC الصحيحة"
+            status.text = "تأكد من الرابط ومن صيغة MAC الصحيحة (مثال: 00:1A:79:XX:XX:XX)"
             return
         }
+        connectJob?.cancel()
+        connectBtn.isEnabled = false
         status.text = "جارٍ الاتصال..."
-        lifecycleScope.launch {
+        connectJob = lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     val c = StalkerClient(url, m)
@@ -115,13 +122,18 @@ class MainActivity : AppCompatActivity() {
                 val n = name.ifBlank { url.trim() }
                 store.save(Server(n, url.trim(), m))
                 refresh()
+                Session.resetCache()
                 Session.client = result.first
                 Session.expiry = result.second
                 Session.serverName = n
                 status.text = "تم الاتصال — تاريخ الانتهاء: ${result.second}"
                 startActivity(Intent(this@MainActivity, ChannelsActivity::class.java))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 status.text = "خطأ: ${e.message}"
+            } finally {
+                connectBtn.isEnabled = true
             }
         }
     }
