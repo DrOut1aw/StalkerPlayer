@@ -15,9 +15,21 @@ import java.util.concurrent.TimeUnit
 data class Genre(val id: String, val title: String)
 data class Channel(val id: String, val name: String, val cmd: String, val genreId: String)
 
+/** واجهة موحدة لعميل IPTV (تدعم Stalker و Xtream Codes) */
+interface IptvClient {
+    val primaryUserAgent: String
+    val fallbackUserAgent: String
+    fun connect()
+    fun expiry(): String
+    fun genres(): List<Genre>
+    fun channels(): List<Channel>
+    fun resolve(cmd: String, forceRefresh: Boolean = false): String
+    fun streamHeaders(usePrimaryHeaders: Boolean = true): Map<String, String>
+}
+
 /** الجلسة الحالية المشتركة بين الشاشات */
 object Session {
-    var client: StalkerClient? = null
+    var client: IptvClient? = null
     var expiry: String = ""
     var serverName: String = ""
     var cachedGenres: List<Genre>? = null
@@ -29,20 +41,24 @@ object Session {
     }
 }
 
-private fun str(o: JSONObject, key: String): String =
+internal fun str(o: JSONObject, key: String): String =
     if (o.isNull(key)) "" else o.optString(key, "").trim()
 
 /**
  * عميل بروتوكول Stalker / Ministra (محاكاة جهاز MAG).
  * portalUrl مثل: http://host:8080/c/   و  mac مثل: 00:1A:79:XX:XX:XX
  */
-class StalkerClient(portalUrl: String, mac: String) {
+class StalkerClient(portalUrl: String, mac: String) : IptvClient {
 
     companion object {
         const val UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 " +
             "(KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
         const val VLC_UA = "VLC/3.0.20 LibVLC/3.0.20"
+        const val EXO_UA = "IPTVSmartersPlayer"
     }
+
+    override val primaryUserAgent: String = UA
+    override val fallbackUserAgent: String = VLC_UA
 
     val mac: String = mac.trim().uppercase(Locale.ROOT)
     private val origin: String
@@ -82,8 +98,8 @@ class StalkerClient(portalUrl: String, mac: String) {
     val cookieHeader: String
         get() = "mac=$mac; stb_lang=en; timezone=GMT"
 
-    fun streamHeaders(useMagHeaders: Boolean = true): Map<String, String> {
-        if (!useMagHeaders) {
+    override fun streamHeaders(usePrimaryHeaders: Boolean): Map<String, String> {
+        if (!usePrimaryHeaders) {
             return mapOf("Accept" to "*/*")
         }
         val map = LinkedHashMap<String, String>()
@@ -125,7 +141,7 @@ class StalkerClient(portalUrl: String, mac: String) {
         parse(fetch("$apiUrl?$query&JsHttpRequest=1-xml"))
 
     /** يجرّب مسارات البورتال الشائعة ثم يعمل handshake */
-    fun connect() {
+    override fun connect() {
         val candidates = listOf(
             "$origin$basePath/portal.php",
             "$origin$basePath/server/load.php",
@@ -164,7 +180,7 @@ class StalkerClient(portalUrl: String, mac: String) {
     }
 
     /** تاريخ انتهاء الاشتراك */
-    fun expiry(): String {
+    override fun expiry(): String {
         val js = runCatching {
             api("type=account_info&action=get_main_info").optJSONObject("js")
         }.getOrNull()
@@ -181,7 +197,7 @@ class StalkerClient(portalUrl: String, mac: String) {
         return v.ifEmpty { "غير متوفر" }
     }
 
-    fun genres(): List<Genre> {
+    override fun genres(): List<Genre> {
         val arr = api("type=itv&action=get_genres").optJSONArray("js") ?: return emptyList()
         val out = ArrayList<Genre>()
         for (i in 0 until arr.length()) {
@@ -205,7 +221,7 @@ class StalkerClient(portalUrl: String, mac: String) {
         return out
     }
 
-    fun channels(): List<Channel> {
+    override fun channels(): List<Channel> {
         val js = runCatching { api("type=itv&action=get_all_channels").opt("js") }.getOrNull()
         val arr = when (js) {
             is JSONArray -> js
@@ -234,7 +250,7 @@ class StalkerClient(portalUrl: String, mac: String) {
     }
 
     /** يحوّل cmd الخاص بالقناة إلى رابط بث فعلي مع تجديد الجلسة تلقائياً عند الحاجة */
-    fun resolve(cmd: String, forceRefresh: Boolean = false): String {
+    override fun resolve(cmd: String, forceRefresh: Boolean): String {
         if (forceRefresh) {
             runCatching { connect() }
         }
@@ -298,7 +314,6 @@ class StalkerClient(portalUrl: String, mac: String) {
         ) {
             return false
         }
-        // روابط localhost الداخلية لا تعمل بدون create_link
         if (lower.startsWith("http://localhost") || lower.startsWith("https://localhost") ||
             lower.startsWith("http://127.0.0.1") || lower.startsWith("https://127.0.0.1")
         ) {

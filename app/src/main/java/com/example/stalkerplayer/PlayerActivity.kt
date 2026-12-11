@@ -65,7 +65,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var tvError: TextView
     private lateinit var btnResize: TextView
 
-    private lateinit var client: StalkerClient
+    private lateinit var client: IptvClient
     private lateinit var channelCmd: String
     private var channelName: String = ""
     private var lastResolvedUrl: String = ""
@@ -207,6 +207,18 @@ class PlayerActivity : AppCompatActivity() {
     private fun buildAttempts(url: String): List<Attempt> {
         val primaryMime = detectMimeType(url)
         val flippedMime = if (primaryMime == MimeTypes.APPLICATION_M3U8) null else MimeTypes.APPLICATION_M3U8
+        if (client is XtreamClient) {
+            return listOf(
+                // 1. المحاولة الأساسية (m3u8 أو ts حسب السيرفر)
+                Attempt(mimeType = primaryMime, useMagHeaders = true, refreshLink = false, swapExtension = false),
+                // 2. تبديل الامتداد (.m3u8 <-> .ts)
+                Attempt(mimeType = flippedMime, useMagHeaders = true, refreshLink = false, swapExtension = true),
+                // 3. تجربة User-Agent بديل على الرابط الأساسي
+                Attempt(mimeType = primaryMime, useMagHeaders = false, refreshLink = false, swapExtension = false),
+                // 4. تجربة User-Agent بديل مع تبديل الامتداد
+                Attempt(mimeType = flippedMime, useMagHeaders = false, refreshLink = false, swapExtension = true)
+            )
+        }
         return listOf(
             // 1. المحاولة الأساسية ببيانات MAG وبالتعرف التلقائي
             Attempt(mimeType = primaryMime, useMagHeaders = true, refreshLink = false, swapExtension = false),
@@ -227,6 +239,8 @@ class PlayerActivity : AppCompatActivity() {
                 Pair(url.replace(Regex("extension=m3u8", RegexOption.IGNORE_CASE), "extension=ts"), null)
             url.endsWith(".ts", ignoreCase = true) ->
                 Pair(url.dropLast(3) + ".m3u8", MimeTypes.APPLICATION_M3U8)
+            url.endsWith(".m3u8", ignoreCase = true) ->
+                Pair(url.dropLast(5) + ".ts", null)
             else -> Pair(url, MimeTypes.APPLICATION_M3U8)
         }
     }
@@ -276,7 +290,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun playUrl(url: String, mimeType: String?, useMagHeaders: Boolean) {
         releasePlayer()
 
-        val ua = if (useMagHeaders) StalkerClient.UA else StalkerClient.VLC_UA
+        val ua = if (useMagHeaders) client.primaryUserAgent else client.fallbackUserAgent
         val dataSourceFactory = OkHttpDataSource.Factory(streamHttpClient)
             .setUserAgent(ua)
             .setDefaultRequestProperties(client.streamHeaders(useMagHeaders))

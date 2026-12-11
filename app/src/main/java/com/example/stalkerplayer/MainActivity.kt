@@ -3,11 +3,14 @@ package com.example.stalkerplayer
 import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -22,14 +25,20 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private lateinit var store: ServerStore
+    private lateinit var modeGroup: RadioGroup
+    private lateinit var rbXtream: RadioButton
+    private lateinit var rbStalker: RadioButton
     private lateinit var nameEt: EditText
     private lateinit var urlEt: EditText
     private lateinit var macEt: EditText
+    private lateinit var userEt: EditText
+    private lateinit var passEt: EditText
     private lateinit var connectBtn: Button
     private lateinit var status: TextView
     private lateinit var list: ListView
     private var servers = mutableListOf<Server>()
     private var connectJob: Job? = null
+    private var currentType: String = Server.TYPE_XTREAM
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,27 +50,65 @@ class MainActivity : AppCompatActivity() {
             setPadding(pad, pad, pad, pad)
         }
 
+        rbXtream = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Xtream (يوزر وباسورد)"
+            isChecked = true
+        }
+        rbStalker = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Stalker (MAC)"
+        }
+        modeGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            addView(rbXtream)
+            addView(rbStalker)
+        }
+
         nameEt = EditText(this).apply { hint = "اسم السيرفر (اختياري)" }
         urlEt = EditText(this).apply {
-            hint = "رابط البورتال  http://host:8080/c/"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         macEt = EditText(this).apply {
             hint = "عنوان MAC  00:1A:79:XX:XX:XX"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
         }
+        userEt = EditText(this).apply {
+            hint = "اسم المستخدم (Username)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        passEt = EditText(this).apply {
+            hint = "كلمة المرور (Password)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
         connectBtn = Button(this).apply {
             text = "اتصال وحفظ"
             setOnClickListener {
-                connect(nameEt.text.toString(), urlEt.text.toString(), macEt.text.toString())
+                if (currentType == Server.TYPE_XTREAM) {
+                    connectXtream(
+                        nameEt.text.toString(),
+                        urlEt.text.toString(),
+                        userEt.text.toString(),
+                        passEt.text.toString()
+                    )
+                } else {
+                    connectStalker(
+                        nameEt.text.toString(),
+                        urlEt.text.toString(),
+                        macEt.text.toString()
+                    )
+                }
             }
         }
         status = TextView(this).apply { setPadding(0, pad / 2, 0, pad / 2) }
         list = ListView(this)
 
+        root.addView(modeGroup)
         root.addView(nameEt)
         root.addView(urlEt)
         root.addView(macEt)
+        root.addView(userEt)
+        root.addView(passEt)
         root.addView(connectBtn)
         root.addView(status)
         root.addView(
@@ -73,14 +120,28 @@ class MainActivity : AppCompatActivity() {
         )
         setContentView(root)
 
+        modeGroup.setOnCheckedChangeListener { _, checkedId ->
+            setMode(if (checkedId == rbXtream.id) Server.TYPE_XTREAM else Server.TYPE_STALKER)
+        }
+        setMode(Server.TYPE_XTREAM)
+
         list.setOnItemClickListener { _, _, pos, _ ->
+            if (pos !in servers.indices) return@setOnItemClickListener
             val s = servers[pos]
+            setMode(s.type)
             nameEt.setText(s.name)
             urlEt.setText(s.url)
-            macEt.setText(s.mac)
-            connect(s.name, s.url, s.mac)
+            if (s.type == Server.TYPE_XTREAM) {
+                userEt.setText(s.username)
+                passEt.setText(s.password)
+                connectXtream(s.name, s.url, s.username, s.password)
+            } else {
+                macEt.setText(s.mac)
+                connectStalker(s.name, s.url, s.mac)
+            }
         }
         list.setOnItemLongClickListener { _, _, pos, _ ->
+            if (pos !in servers.indices) return@setOnItemLongClickListener true
             AlertDialog.Builder(this)
                 .setMessage("حذف هذا السيرفر؟")
                 .setPositiveButton("حذف") { _, _ ->
@@ -94,38 +155,86 @@ class MainActivity : AppCompatActivity() {
         refresh()
     }
 
+    private fun setMode(type: String) {
+        currentType = type
+        if (type == Server.TYPE_XTREAM) {
+            if (!rbXtream.isChecked) rbXtream.isChecked = true
+            urlEt.hint = "رابط السيرفر  http://host:8080"
+            macEt.visibility = View.GONE
+            userEt.visibility = View.VISIBLE
+            passEt.visibility = View.VISIBLE
+        } else {
+            if (!rbStalker.isChecked) rbStalker.isChecked = true
+            urlEt.hint = "رابط البورتال  http://host:8080/c/"
+            macEt.visibility = View.VISIBLE
+            userEt.visibility = View.GONE
+            passEt.visibility = View.GONE
+        }
+    }
+
     private fun refresh() {
         servers = store.all()
         list.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_list_item_1,
-            servers.map { "${it.name}\n${it.url}\n${it.mac}" }
+            servers.map { s ->
+                if (s.type == Server.TYPE_XTREAM) {
+                    "[Xtream] ${s.name}\n${s.url}\nUser: ${s.username}"
+                } else {
+                    "[Stalker] ${s.name}\n${s.url}\n${s.mac}"
+                }
+            }
         )
     }
 
-    private fun connect(name: String, url: String, mac: String) {
+    private fun connectStalker(name: String, url: String, mac: String) {
         val m = mac.trim().replace("-", ":").uppercase(Locale.ROOT)
         if (url.isBlank() || !Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$").matches(m)) {
             status.text = "تأكد من الرابط ومن صيغة MAC الصحيحة (مثال: 00:1A:79:XX:XX:XX)"
             return
         }
+        val cleanUrl = url.trim()
+        val n = name.trim().ifBlank { cleanUrl }
+        val server = Server(name = n, url = cleanUrl, type = Server.TYPE_STALKER, mac = m)
+        startConnect(server) { StalkerClient(cleanUrl, m) }
+    }
+
+    private fun connectXtream(name: String, url: String, user: String, pass: String) {
+        val cleanUrl = url.trim()
+        val u = user.trim()
+        val p = pass.trim()
+        if (cleanUrl.isBlank() || u.isBlank() || p.isBlank()) {
+            status.text = "أدخل رابط السيرفر واسم المستخدم وكلمة المرور"
+            return
+        }
+        val n = name.trim().ifBlank { cleanUrl }
+        val server = Server(
+            name = n,
+            url = cleanUrl,
+            type = Server.TYPE_XTREAM,
+            username = u,
+            password = p
+        )
+        startConnect(server) { XtreamClient(cleanUrl, u, p) }
+    }
+
+    private fun startConnect(server: Server, factory: () -> IptvClient) {
         connectJob?.cancel()
         connectBtn.isEnabled = false
         status.text = "جارٍ الاتصال..."
         connectJob = lifecycleScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    val c = StalkerClient(url, m)
+                    val c = factory()
                     c.connect()
                     Pair(c, c.expiry())
                 }
-                val n = name.ifBlank { url.trim() }
-                store.save(Server(n, url.trim(), m))
+                store.save(server)
                 refresh()
                 Session.resetCache()
                 Session.client = result.first
                 Session.expiry = result.second
-                Session.serverName = n
+                Session.serverName = server.name
                 status.text = "تم الاتصال — تاريخ الانتهاء: ${result.second}"
                 startActivity(Intent(this@MainActivity, ChannelsActivity::class.java))
             } catch (e: CancellationException) {
